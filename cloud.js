@@ -12,7 +12,8 @@
 const CLIENT_ID = '28cf7d21-a149-4b26-b20f-1c9be5b0e4ab';
 const AUTH = 'https://login.microsoftonline.com/common/oauth2/v2.0';
 const GRAPH = 'https://graph.microsoft.com/v1.0';
-const SCOPES = 'openid profile offline_access User.Read Files.ReadWrite.All Calendars.Read People.Read Contacts.Read';
+const BASE_SCOPES = 'openid profile offline_access Files.ReadWrite.AppFolder';   // only the zNOTES folder in OneDrive
+const TEAM_SCOPE = 'Files.Read.All';                                              // asked for only when someone joins another person's team
 const REDIRECT = new URL('./', location.href).href.split('?')[0].split('#')[0];
 const POLL_MS = 15000;
 const W = window, D = document;
@@ -54,12 +55,14 @@ const b64u = buf => btoa(String.fromCharCode(...new Uint8Array(buf))).replace(/\
 const rnd = n => b64u(crypto.getRandomValues(new Uint8Array(n)));
 let needSignIn = false, signError = '';
 
-async function signIn(hint) {
+async function signIn(hint, scope) {
+  scope = scope || (auth && auth.scope) || BASE_SCOPES;
+  localStorage.setItem('znotes.scope', scope);
   const v = rnd(48), s = rnd(16);
   localStorage.setItem('znotes.pkce', JSON.stringify({ v, s, t: Date.now() }));
   localStorage.setItem('znotes.lastRedirect', String(Date.now()));
   const ch = b64u(await crypto.subtle.digest('SHA-256', new TextEncoder().encode(v)));
-  const q = new URLSearchParams({ client_id: CLIENT_ID, response_type: 'code', redirect_uri: REDIRECT, response_mode: 'query', scope: SCOPES, state: s, code_challenge: ch, code_challenge_method: 'S256' });
+  const q = new URLSearchParams({ client_id: CLIENT_ID, response_type: 'code', redirect_uri: REDIRECT, response_mode: 'query', scope, state: s, code_challenge: ch, code_challenge_method: 'S256' });
   if (hint) q.set('login_hint', hint); else q.set('prompt', 'select_account');
   location.assign(AUTH + '/authorize?' + q);
 }
@@ -67,7 +70,7 @@ async function signIn(hint) {
 async function tokenRequest(params) {
   let r;
   try {
-    r = await fetch(AUTH + '/token', { method: 'POST', headers: { 'Content-Type': 'application/x-www-form-urlencoded' }, body: new URLSearchParams({ client_id: CLIENT_ID, scope: SCOPES, ...params }) });
+    r = await fetch(AUTH + '/token', { method: 'POST', headers: { 'Content-Type': 'application/x-www-form-urlencoded' }, body: new URLSearchParams({ client_id: CLIENT_ID, scope: (auth && auth.scope) || localStorage.getItem('znotes.scope') || BASE_SCOPES, ...params }) });
   } catch (e) { throw err('You appear to be offline', 'offline'); }
   const j = await r.json().catch(() => ({}));
   if (!r.ok) throw err(j.error_description || j.error || ('Sign-in failed (' + r.status + ')'), /invalid_grant|interaction_required|login_required|consent_required/.test(j.error || '') ? 'needs_signin' : 'token_failed');
@@ -122,10 +125,15 @@ async function finishRedirect() {
   if (e) { signError = e.split('\n')[0].slice(0, 300); return; }
   if (!p || p.s !== state) { signError = 'Sign-in could not be confirmed. Please try again.'; return; }
   try {
-    keepTokens(await tokenRequest({ grant_type: 'authorization_code', code, redirect_uri: REDIRECT, code_verifier: p.v }));
-    const me = await graph('/me?$select=id,displayName,mail,userPrincipalName');
+    const j = await tokenRequest({ grant_type: 'authorization_code', code, redirect_uri: REDIRECT, code_verifier: p.v, scope: localStorage.getItem('znotes.scope') || BASE_SCOPES });
+    keepTokens(j);
+    auth.scope = localStorage.getItem('znotes.scope') || BASE_SCOPES;
+    const c = JSON.parse(decodeURIComponent(escape(atob(String(j.id_token || '').split('.')[1].replace(/-/g, '+').replace(/_/g, '/')))));
+    const me = { id: c.oid || c.sub, displayName: c.name || '', mail: c.email || '', userPrincipalName: c.preferred_username || '' };
+    if (!me.id) throw err('Sign-in did not return an account', 'token_failed');
     const prev = await idb.get('meta', 'acct').catch(() => null);
-    if (prev && prev !== me.id) { for (const s of ['docs', 'pending', 'meta', 'assets', 'team']) await idb.clear(s); try { await caches.delete('znotes-blobs'); } catch (x) {} }
+    const prevEmail = String((auth && auth.acct && auth.acct.email) || '').toLowerCase(), newEmail = String(me.mail || me.userPrincipalName || '').toLowerCase();
+    if (prev && prev !== me.id && !(prevEmail && prevEmail === newEmail)) { for (const s of ['docs', 'pending', 'meta', 'assets', 'team']) await idb.clear(s); try { await caches.delete('znotes-blobs'); } catch (x) {} }
     await idb.set('meta', 'acct', me.id);
     auth.acct = { id: me.id, name: me.displayName || '', email: me.mail || me.userPrincipalName || '' };
     saveAuth();
@@ -184,7 +192,7 @@ async function withFolder(name, fn) {
   catch (e) {
     if (e.status !== 404) throw e;
     await idb.del('meta', 'f_' + name);
-    if (name === 'data') { await idb.del('meta', 'delta'); tags = {}; }
+    if (name === 'data') tags = {};
     return fn(await folderId(name));
   }
 }
@@ -206,23 +214,20 @@ async function downloadJson(it) {
 }
 
 async function pull() { return withFolder('data', pullIn); }
+const recentPut = new Map();
+async function listFolder(path) {
+  let url = path + '/children?$top=999', out = [];
+  while (url) { const j = await graph(url); out = out.concat(j.value || []); url = j['@odata.nextLink'] || null; }
+  return out;
+}
 async function pullIn(fid) {
-  let link = (await idb.get('meta', 'delta')) || ('/me/drive/items/' + fid + '/delta');
-  const changed = [], gone = [];
-  while (link) {
-    let j;
-    try { j = await graph(link); }
-    catch (e) { if (e.status === 410) { await idb.del('meta', 'delta'); link = '/me/drive/items/' + fid + '/delta'; tags = {}; continue; } throw e; }
-    for (const it of j.value || []) {
-      if (it.id === fid) continue;
-      if (it.deleted) { const id = items[it.id] || (it.name ? dec(it.name) : null); if (id) gone.push(id); delete items[it.id]; delete tags[it.id]; continue; }
-      if (!it.file || !/\.json$/i.test(it.name || '')) continue;
-      if (it.parentReference && it.parentReference.id && it.parentReference.id !== fid) continue;
-      if (tags[it.id] && it.cTag && tags[it.id] === it.cTag && cache.has(items[it.id])) continue;
-      changed.push(it);
-    }
-    if (j['@odata.nextLink']) link = j['@odata.nextLink'];
-    else { link = null; var deltaLink = j['@odata.deltaLink']; }
+  const list = await listFolder('/me/drive/items/' + fid);
+  const changed = [], seen = new Set();
+  for (const it of list) {
+    if (!it.file || !/\.json$/i.test(it.name || '')) continue;
+    seen.add(dec(it.name));
+    if (tags[it.id] && it.cTag && tags[it.id] === it.cTag && cache.has(items[it.id])) continue;
+    changed.push(it);
   }
   let touched = false;
   for (let i = 0; i < changed.length; i += 6) {
@@ -236,9 +241,14 @@ async function pullIn(fid) {
       cache.set(id, d); touched = true; await idb.set('docs', id, d);
     }));
   }
-  for (const id of gone) { if (pending.has(id) || !cache.has(id)) continue; cache.delete(id); touched = true; await idb.del('docs', id); }
+  const known = new Set(Object.values(items));
+  for (const id of [...cache.keys()]) {
+    if (seen.has(id) || pending.has(id) || !known.has(id)) continue;
+    if (Date.now() - (recentPut.get(id) || 0) < 120000) continue;
+    cache.delete(id); touched = true; await idb.del('docs', id);
+    for (const [k, v] of Object.entries(items)) if (v === id) { delete items[k]; delete tags[k]; }
+  }
   await idb.set('meta', 'items', items); await idb.set('meta', 'tags', tags);
-  if (deltaLink) await idb.set('meta', 'delta', deltaLink);
   return touched;
 }
 
@@ -246,6 +256,7 @@ async function putDoc(p) { return withFolder('data', fid => putDocIn(fid, p)); }
 async function putDocIn(fid, p) {
   const it = await graph('/me/drive/items/' + fid + ':/' + encodeURIComponent(enc(p.id)) + ':/content', { method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(p.data) });
   if (it && it.id) { items[it.id] = p.id; if (it.cTag) tags[it.id] = it.cTag; }
+  recentPut.set(p.id, Date.now());
 }
 async function delDoc(p) {
   const fid = await folderId('data');
@@ -328,6 +339,7 @@ const TEAM_KINDS = new Set(['contact', 'company', 'site', 'dept']);
 const PERSONAL = ['author', 'autosave', 'odDrive', 'odFolder', 'odName', 'odUrl', 'theme'];
 const tcache = new Map();
 let tItems = {}, teamLastPull = 0, teamLost = false, deniedAt = 0;
+const tBase = t => t.role === 'owner' ? `/me/drive/items/${t.folderId}` : `/drives/${t.driveId}/items/${t.folderId}`;
 const teamCfg = () => { const c = cache.get('zteam'); return c && c.driveId && c.folderId ? c : null; };
 const stable = v => JSON.stringify(v, (k, x) => x && typeof x === 'object' && !Array.isArray(x) ? Object.keys(x).sort().reduce((o, q) => (o[q] = x[q], o), {}) : x);
 const pick = (o, ks) => { const r = {}; ks.forEach(k => { if (o && k in o) r[k] = o[k]; }); return r; };
@@ -389,7 +401,7 @@ async function teamDel(id) {
 }
 async function teamWrite(p) {
   const t = teamCfg(); if (!t) return;
-  const base = `/drives/${t.driveId}/items/${t.folderId}:/${encodeURIComponent(enc(p.id))}`;
+  const base = `${tBase(t)}:/${encodeURIComponent(enc(p.id))}`;
   if (p.op === 'del') { try { await graph(base, { method: 'DELETE' }); } catch (e) { if (e.status !== 404) throw e; } return; }
   const it = await graph(base + ':/content', { method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(p.data) });
   if (it && it.id) tItems[it.id] = { id: p.id, cTag: it.cTag };
@@ -397,7 +409,7 @@ async function teamWrite(p) {
 async function pullTeam(force) {
   const t = teamCfg(); if (!t) return false;
   if (!force && Date.now() - teamLastPull < 45000 && tcache.size) return false;
-  let url = `/drives/${t.driveId}/items/${t.folderId}/children?$top=999`, list = [];
+  let url = `${tBase(t)}/children?$top=999`, list = [];
   try { while (url) { const j = await graph(url); list = list.concat(j.value || []); url = j['@odata.nextLink'] || null; } }
   catch (e) {
     if (e.status === 403 || e.status === 404) { if (!teamLost) { teamLost = true; toast('zNOTES can’t reach the shared team folder. Using the last copy saved on this device.'); } return false; }
@@ -425,9 +437,10 @@ async function pullTeam(force) {
 
 async function startTeam() {
   const me = (auth && auth.acct) || {};
-  const drv = await graph('/me/drive?$select=id');
-  const f = await graph('/me/drive/root/children', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ name: 'zNOTES Team', folder: {}, '@microsoft.graph.conflictBehavior': 'rename' }) });
-  await graph(`/drives/${drv.id}/items/${f.id}:/_team.json:/content`, { method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ app: 'zNOTES', ownerName: me.name || '', ownerEmail: me.email || '', created: new Date().toISOString() }) });
+  const root = await graph('/me/drive/special/approot');
+  const f = await graph('/me/drive/items/' + root.id + '/children', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ name: 'Team', folder: {}, '@microsoft.graph.conflictBehavior': 'rename' }) });
+  const drv = { id: (f.parentReference && f.parentReference.driveId) || (root.parentReference && root.parentReference.driveId) };
+  await graph(`/me/drive/items/${f.id}:/_team.json:/content`, { method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ app: 'zNOTES', ownerName: me.name || '', ownerEmail: me.email || '', created: new Date().toISOString() }) });
   const cfg = { id: 'zteam', kind: 'zteam', driveId: drv.id, folderId: f.id, role: 'owner', ownerName: me.name || '', ownerEmail: me.email || '', folderName: f.name, webUrl: f.webUrl || '' };
   const ps = cache.get('settings') || {};
   await personalSet('zteam', cfg);
@@ -438,6 +451,14 @@ async function startTeam() {
 }
 async function joinTeam(code) {
   code = String(code || '').trim();
+  if (!/zt:|^https?:/.test(code)) throw err('That doesn’t look like a team code or a OneDrive link.', 'bad_code');
+  if (!((auth && auth.scope) || '').includes(TEAM_SCOPE)) {
+    localStorage.setItem('znotes.pendingJoin', code);
+    toast('Microsoft will ask you to allow zNOTES to read the shared team folder…');
+    await sleep(1200);
+    signIn(auth.acct && auth.acct.email, BASE_SCOPES + ' ' + TEAM_SCOPE);
+    return new Promise(() => {});
+  }
   let driveId, folderId;
   const m = code.match(/^zt:([^:]+):(.+)$/);
   if (m) { driveId = m[1]; folderId = m[2]; }
@@ -465,11 +486,11 @@ async function leaveTeam() {
 }
 async function teamInvite(email) {
   const t = teamCfg(); const me = (auth && auth.acct) || {};
-  await graph(`/drives/${t.driveId}/items/${t.folderId}/invite`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ recipients: [{ email }], roles: ['read'], requireSignIn: true, sendInvitation: true, message: `${me.name || 'I'} shared the zNOTES team settings with you. Open zNOTES, go to Settings › Team, and paste this team code: zt:${t.driveId}:${t.folderId}` }) });
+  await graph(`${tBase(t)}/invite`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ recipients: [{ email }], roles: ['read'], requireSignIn: true, sendInvitation: true, message: `${me.name || 'I'} shared the zNOTES team settings with you. Open zNOTES, go to Settings › Team, and paste this team code: zt:${t.driveId}:${t.folderId}` }) });
 }
 async function teamMembers() {
   const t = teamCfg();
-  const j = await graph(`/drives/${t.driveId}/items/${t.folderId}/permissions`);
+  const j = await graph(`${tBase(t)}/permissions`);
   return (j.value || []).filter(p => !(p.roles || []).includes('owner')).map(p => {
     const ids = [p.grantedToV2, ...(p.grantedToIdentitiesV2 || [])].filter(Boolean).map(g => g.user || g.siteUser || {}).filter(u => u.displayName || u.email);
     const names = ids.map(u => u.displayName || u.email);
@@ -478,7 +499,7 @@ async function teamMembers() {
     return { id: p.id, names, role: (p.roles || []).join(', ') };
   });
 }
-async function teamRemove(pid) { const t = teamCfg(); await graph(`/drives/${t.driveId}/items/${t.folderId}/permissions/${pid}`, { method: 'DELETE' }); }
+async function teamRemove(pid) { const t = teamCfg(); await graph(`${tBase(t)}/permissions/${pid}`, { method: 'DELETE' }); }
 
 const DB = {
   collection() {
@@ -528,8 +549,8 @@ async function renderTeam(box) {
   if (!t) {
     box.innerHTML = `<p class="note" style="margin:0 0 8px">Share one set of settings, templates and directory (people, companies, sites, departments) with everyone who uses zNOTES. Each person’s notes stay private in their own OneDrive.</p>
       <div style="display:grid;gap:14px">
-      <div><b>Start a team</b><p class="note" style="margin:2px 0 6px">Creates a “zNOTES Team” folder in your OneDrive and moves your current settings, templates and directory into it. You can then invite people by email. Only you will be able to change them.</p><button class="tb pri sm" data-zt="start">Start a team</button></div>
-      <div><b>Join a team</b><p class="note" style="margin:2px 0 6px">Paste the team code (it starts with <b>zt:</b>) from the invitation email, or the OneDrive link to the team folder.</p><div style="display:flex;gap:6px"><input type="text" id="ztCode" placeholder="zt:… or https://1drv.ms/…"><button class="tb pri sm" data-zt="join">Join</button></div></div>
+      <div><b>Start a team</b><p class="note" style="margin:2px 0 6px">Creates a Team folder inside Apps › zNOTES in your OneDrive and moves your current settings, templates and directory into it. You can then invite people by email. Only you will be able to change them.</p><button class="tb pri sm" data-zt="start">Start a team</button></div>
+      <div><b>Join a team</b><p class="note" style="margin:2px 0 6px">The first time, Microsoft asks you to let zNOTES read the folder that was shared with you. Paste the team code (it starts with <b>zt:</b>) from the invitation email, or the OneDrive link to the team folder.</p><div style="display:flex;gap:6px"><input type="text" id="ztCode" placeholder="zt:… or https://1drv.ms/…"><button class="tb pri sm" data-zt="join">Join</button></div></div>
       </div><p class="note" id="ztMsg" style="margin:8px 0 0"></p>`;
     return;
   }
@@ -559,10 +580,10 @@ D.addEventListener('click', async e => {
   const say = t => { if (msg) msg.textContent = t; };
   const k = b.dataset.zt; b.disabled = true;
   try {
-    if (k === 'start') { if (!confirm('Start a team? Your settings, templates and directory will move into a shared “zNOTES Team” folder in your OneDrive.')) return; say('Setting up the team folder…'); await startTeam(); toast('Team started. Now invite people.'); }
+    if (k === 'start') { if (!confirm('Start a team? Your settings, templates and directory will move into a shared Team folder inside Apps › zNOTES in your OneDrive.')) return; say('Setting up the team folder…'); await startTeam(); toast('Team started. Now invite people.'); }
     if (k === 'join') { say('Joining…'); await joinTeam(box.querySelector('#ztCode').value); toast('Joined the team'); }
     if (k === 'leave') { if (!confirm('Leave the team? You’ll keep a copy of the current settings and directory, but they will stop updating.')) return; await leaveTeam(); toast('You left the team'); }
-    if (k === 'stop') { if (!confirm('Stop sharing? Your settings and directory move back into your own zNOTES. Members keep their last copy until they leave the team. The “zNOTES Team” folder stays in your OneDrive until you delete it.')) return; await leaveTeam(); toast('Team sharing stopped'); }
+    if (k === 'stop') { if (!confirm('Stop sharing? Your settings and directory move back into your own zNOTES. Members keep their last copy until they leave the team. The Team folder stays in Apps › zNOTES until you delete it.')) return; await leaveTeam(); toast('Team sharing stopped'); }
     if (k === 'refresh') { await pullTeam(true); emitSoon(); toast('Team settings are up to date'); }
     if (k === 'copy') { const i = box.querySelector('#ztCodeOut'); try { await navigator.clipboard.writeText(i.value); toast('Team code copied'); } catch (x) { i.select(); } return; }
     if (k === 'invite') { const em = box.querySelector('#ztEmail').value.trim(); if (!/^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(em)) { say('Enter an email address.'); return; } say('Sending invitation…'); await teamInvite(em); toast('Invitation sent to ' + em); }
@@ -686,20 +707,23 @@ const DESK = {
 
 /* ---------------- Microsoft 365: OneDrive folders, people, calendar ---------------- */
 const b64ToBytes = s => Uint8Array.from(atob(s), c => c.charCodeAt(0));
-const asDateTime = v => /^\d{4}-\d\d-\d\d$/.test(v || '') ? new Date(v + 'T00:00').toISOString() : v;
 const TOOLS = {
+  // PDF folders: only folders inside Apps › zNOTES. Typing a new name creates it.
   async sharepoint_folder_search({ name, limit }) {
-    const q = String(name || '').replace(/'/g, "''");
-    const j = await graph(`/me/drive/root/search(q='${encodeURIComponent(q)}')?$top=100&$select=id,name,folder,parentReference,webUrl`);
-    return (j.value || []).filter(x => x.folder).slice(0, limit || 10).map(x => ({
-      driveId: x.parentReference && x.parentReference.driveId, id: x.id, name: x.name, webUrl: x.webUrl,
-      folderPath: decodeURIComponent(((x.parentReference && x.parentReference.path) || '').replace(/^\/drive(s\/[^/]+)?\/root:?/, '').replace(/^\//, ''))
-    }));
+    const root = await graph('/me/drive/special/approot');
+    const q = String(name || '').trim();
+    const skip = new Set(['data', 'assets', 'team']);
+    let list = (await listFolder('/me/drive/items/' + root.id)).filter(x => x.folder && !skip.has(String(x.name).toLowerCase()));
+    let hits = q && q !== '*' ? list.filter(x => x.name.toLowerCase().includes(q.toLowerCase())) : list;
+    if (q && q !== '*' && !hits.some(x => x.name.toLowerCase() === q.toLowerCase()) && !skip.has(q.toLowerCase())) {
+      const f = await graph('/me/drive/items/' + root.id + '/children', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ name: q.replace(/[\\/:*?"<>|#%]/g, '-'), folder: {}, '@microsoft.graph.conflictBehavior': 'fail' }) }).catch(() => null);
+      if (f) hits = [f].concat(hits);
+    }
+    return hits.slice(0, limit || 10).map(x => ({ driveId: (x.parentReference && x.parentReference.driveId) || 'me', id: x.id, name: x.name, webUrl: x.webUrl, folderPath: 'Apps › zNOTES' }));
   },
-  async sharepoint_upload_file({ driveId, parentItemId, filename, contentBase64, conflictBehavior }) {
+  async sharepoint_upload_file({ parentItemId, filename, contentBase64, conflictBehavior }) {
     const bin = b64ToBytes(contentBase64), cb = conflictBehavior || 'rename';
-    const base = `/drives/${driveId}/` + (parentItemId ? `items/${parentItemId}` : 'root');
-    const path = `${base}:/${encodeURIComponent(filename)}:`;
+    const path = `/me/drive/items/${parentItemId}:/${encodeURIComponent(filename)}:`;
     if (bin.byteLength <= 4 * 1024 * 1024) {
       const it = await graph(`${path}/content?@microsoft.graph.conflictBehavior=${cb}`, { method: 'PUT', headers: { 'Content-Type': 'application/pdf' }, body: bin });
       return { webUrl: it.webUrl, id: it.id, name: it.name };
@@ -714,31 +738,6 @@ const TOOLS = {
     }
     const it = last ? await last.json().catch(() => ({})) : {};
     return { webUrl: it.webUrl, id: it.id, name: it.name };
-  },
-  async search_people({ query, limit }) {
-    const q = String(query || '').trim(), n = limit || 10;
-    const map = p => ({ displayName: p.displayName || '', mail: (p.scoredEmailAddresses && p.scoredEmailAddresses[0] || p.emailAddresses && p.emailAddresses[0] || {}).address || '', jobTitle: p.jobTitle || '', companyName: p.companyName || '', department: p.department || '' });
-    let out = [];
-    try { const j = await graph(`/me/people?$search=${encodeURIComponent('"' + q + '"')}&$top=${n}`); out = (j.value || []).map(map); }
-    catch (e) { if (e.code === 'offline' || e.code === 'needs_signin') throw e; }
-    if (!out.length) {
-      try {
-        const j = await graph('/me/contacts?$top=500&$select=displayName,emailAddresses,jobTitle,companyName,department');
-        const k = q.toLowerCase();
-        out = (j.value || []).filter(c => ((c.displayName || '') + ' ' + (c.emailAddresses || []).map(x => x.address).join(' ') + ' ' + (c.companyName || '')).toLowerCase().includes(k)).slice(0, n).map(map);
-      } catch (e) { if (e.code === 'offline' || e.code === 'needs_signin') throw e; }
-    }
-    return out.filter(p => p.displayName);
-  },
-  async outlook_calendar_search({ query, afterDateTime, beforeDateTime, limit, order }) {
-    const tz = Intl.DateTimeFormat().resolvedOptions().timeZone || 'UTC';
-    const qs = new URLSearchParams({ startDateTime: asDateTime(afterDateTime), endDateTime: asDateTime(beforeDateTime) });
-    const sel = 'id,iCalUId,subject,start,end,location,attendees,organizer,bodyPreview,isAllDay,isCancelled,webLink';
-    const j = await graph(`/me/calendarView?${qs}&$top=200&$orderby=${encodeURIComponent('start/dateTime' + (order === 'newest' ? ' desc' : ''))}&$select=${sel}`, { headers: { Prefer: `outlook.timezone="${tz}"` } });
-    let v = j.value || [];
-    const q = String(query || '').trim().toLowerCase();
-    if (q && q !== '*') v = v.filter(x => [x.subject, x.bodyPreview, x.location && x.location.displayName, (x.attendees || []).map(a => a.emailAddress && (a.emailAddress.name + ' ' + a.emailAddress.address)).join(' ')].join(' ').toLowerCase().includes(q));
-    return v.slice(0, limit || 25);
   }
 };
 const MCP = {
@@ -839,6 +838,13 @@ const ready = (async () => {
   return auth;
 })();
 
+ready.then(async () => {
+  const code = localStorage.getItem('znotes.pendingJoin');
+  if (!code || !((auth && auth.scope) || '').includes(TEAM_SCOPE)) return;
+  localStorage.removeItem('znotes.pendingJoin');
+  try { await joinTeam(code); toast('Joined the team'); const b = D.getElementById('zTeam'); if (b) renderTeam(b); }
+  catch (e) { toast(e.message || 'Could not join the team'); }
+});
 setInterval(() => { if (D.visibilityState === 'visible') sync(); }, POLL_MS);
 D.addEventListener('visibilitychange', () => { if (D.visibilityState === 'visible') kick(100); });
 W.addEventListener('online', () => { online = true; kick(100); });
